@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useCallback, useEffect } from 'react';
-import { RunAnywhere, ModelCategory, SDKEnvironment } from '@runanywhere/core';
+import { RunAnywhere, ModelCategory, SDKEnvironment, DownloadProgress } from '@runanywhere/core';
 import { LlamaCPP } from '@runanywhere/llamacpp';
 import { ONNX, ModelArtifactType } from '@runanywhere/onnx';
 
@@ -7,7 +7,7 @@ import { ONNX, ModelArtifactType } from '@runanywhere/onnx';
 // See: /Users/shubhammalhotra/Desktop/test-fresh/runanywhere-sdks/examples/react-native/RunAnywhereAI/App.tsx
 const MODEL_IDS = {
   llm: 'lfm2-350m-q8_0', // LiquidAI LFM2 - fast and efficient
-  stt: 'sherpa-onnx-whisper-tiny.en',
+  stt: 'sherpa-onnx-whisper-base.en',
   tts: 'vits-piper-en_US-lessac-medium',
 } as const;
 
@@ -141,7 +141,7 @@ export const ModelServiceProvider: React.FC<ModelServiceProviderProps> = ({ chil
         setLLMDownloadProgress(0);
         
         // Download with progress (per docs: progress.progress is 0-1)
-        await RunAnywhere.downloadModel(MODEL_IDS.llm, (progress) => {
+        await RunAnywhere.downloadModel(MODEL_IDS.llm, (progress: DownloadProgress) => {
           setLLMDownloadProgress(progress.progress * 100);
         });
         
@@ -237,7 +237,7 @@ export const ModelServiceProvider: React.FC<ModelServiceProviderProps> = ({ chil
         
         console.log('[ModelService] 📥 Model not found on disk, downloading...');
         try {
-          await RunAnywhere.downloadModel(MODEL_IDS.stt, (progress) => {
+          await RunAnywhere.downloadModel(MODEL_IDS.stt, (progress: DownloadProgress) => {
             const pct = progress.progress * 100;
             setSTTDownloadProgress(pct);
           });
@@ -304,7 +304,7 @@ export const ModelServiceProvider: React.FC<ModelServiceProviderProps> = ({ chil
         setIsTTSDownloading(true);
         setTTSDownloadProgress(0);
         
-        await RunAnywhere.downloadModel(MODEL_IDS.tts, (progress) => {
+        await RunAnywhere.downloadModel(MODEL_IDS.tts, (progress: DownloadProgress) => {
           setTTSDownloadProgress(progress.progress * 100);
         });
         
@@ -400,17 +400,15 @@ export const registerDefaultModels = async () => {
     memoryRequirement: 500_000_000,
   });
   
-  // STT Model - Sherpa Whisper Tiny English
-  // Using tar.gz wrapper from RunAnywhere models
-  // Fallback: wrapping github download in ghproxy CDN to prevent DNS resolution errors
-  // Update: Switching to Hugging Face directly since ISP blocks ghproxy and github.com
+  // STT Model - Sherpa Whisper Base (multilingual, ~150MB)
+  // Upgraded from Whisper Tiny for better domain-specific accuracy
   await ONNX.addModel({
     id: MODEL_IDS.stt,
-    name: 'Sherpa Whisper Tiny (ONNX)',
-    url: 'https://huggingface.co/runanywhere/sherpa-onnx-whisper-tiny.en/resolve/main/sherpa-onnx-whisper-tiny.en.tar.gz',
+    name: 'Sherpa Whisper Base (ONNX)',
+    url: 'https://huggingface.co/runanywhere/sherpa-onnx-whisper-base.en/resolve/main/sherpa-onnx-whisper-base.en.tar.gz',
     modality: ModelCategory.SpeechRecognition,
     artifactType: ModelArtifactType.TarGzArchive,
-    memoryRequirement: 100_000_000,
+    memoryRequirement: 200_000_000,
   });
   
   // TTS Model - Piper TTS (US English - Medium quality)

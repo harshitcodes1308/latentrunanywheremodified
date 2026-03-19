@@ -6,6 +6,7 @@ import { AppColors } from '../theme';
 
 interface CounterStrategyCardProps {
     strategy: CounterStrategy;
+    isStreaming?: boolean;
     onDismiss?: () => void;
 }
 
@@ -15,6 +16,7 @@ interface CounterStrategyCardProps {
  */
 export const CounterStrategyCard: React.FC<CounterStrategyCardProps> = ({
     strategy,
+    isStreaming = false,
     onDismiss,
 }) => {
     const slideAnim = useRef(new Animated.Value(120)).current;
@@ -100,7 +102,12 @@ export const CounterStrategyCard: React.FC<CounterStrategyCardProps> = ({
 
                 {/* Counter Suggestions */}
                 <View style={styles.suggestionsContainer}>
-                    <Text style={styles.suggestionsLabel}>🛡️ Counter Actions</Text>
+                    <View style={styles.suggestionsLabelRow}>
+                        <Text style={styles.suggestionsLabel}>🛡️ Counter Actions</Text>
+                        {isStreaming && (
+                            <View style={styles.streamingDot} />
+                        )}
+                    </View>
                     {strategy.suggestions.map((suggestion, index) => (
                         <View key={index} style={styles.suggestionRow}>
                             <View style={styles.bulletDot} />
@@ -196,6 +203,19 @@ const styles = StyleSheet.create({
         color: AppColors.accentCyan,
         marginBottom: 10,
         letterSpacing: 0.5,
+    },
+    suggestionsLabelRow: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        marginBottom: 10,
+    },
+    streamingDot: {
+        width: 8,
+        height: 8,
+        borderRadius: 4,
+        backgroundColor: AppColors.accentCyan,
+        marginLeft: 8,
+        opacity: 0.7,
     },
     suggestionRow: {
         flexDirection: 'row',

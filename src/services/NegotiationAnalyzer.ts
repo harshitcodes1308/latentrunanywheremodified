@@ -5,6 +5,7 @@
  */
 
 import { InteractionManager } from 'react-native';
+import { RunAnywhere } from '@runanywhere/core';
 import {
   NegotiationMode,
   NegotiationPattern,
@@ -59,11 +60,14 @@ export class NegotiationAnalyzer {
     sessionDuration: number
   ): Promise<AnalysisResult> {
     // Run analysis in background to avoid blocking UI
-    return new Promise((resolve) => {
-      InteractionManager.runAfterInteractions(() => {
+    return new Promise(async (resolve) => {
+      InteractionManager.runAfterInteractions(async () => {
         try {
           // Analyze patterns from the most recent chunk to optimize speed and maintain high keyword density
-          const detectedPatterns = this.analyzeWindow(chunks, 1);
+          const rawPatterns = this.analyzeWindow(chunks, 1);
+
+          // LLM verification: filter patterns above 60% confidence through tool calling
+          const detectedPatterns = await this.verifyPatternsWithLLM(rawPatterns);
 
           // Calculate cognitive metrics
           const cognitiveMetrics = calculateCognitiveMetrics(
@@ -257,5 +261,95 @@ export class NegotiationAnalyzer {
    */
   cleanup(): void {
     // no continuous analysis to stop
+  }
+
+  // ============================================================================
+  // LLM PATTERN VERIFICATION (Tool Calling)
+  // ============================================================================
+
+  /**
+   * Verify detected patterns using LLM tool calling.
+   * Patterns above 60% confidence are sent to the LLM for verification.
+   * Only patterns confirmed as genuine with confidence > 0.7 are kept.
+   * Falls back to classifier results if LLM is not loaded or errors.
+   */
+  private async verifyPatternsWithLLM(
+    patterns: DetectedPattern[]
+  ): Promise<DetectedPattern[]> {
+    // Separate into high-confidence (needs verification) and low-confidence (pass through)
+    const needsVerification = patterns.filter(p => p.confidenceScore >= 60);
+    const passThrough = patterns.filter(p => p.confidenceScore < 60);
+
+    if (needsVerification.length === 0) {
+      return patterns;
+    }
+
+    try {
+      // Check if LLM is loaded
+      const isLLMLoaded = await RunAnywhere.isModelLoaded();
+      if (!isLLMLoaded) {
+        console.log('[NegotiationAnalyzer] ⚠️ LLM not loaded, skipping pattern verification');
+        return patterns;
+      }
+
+      const verifyPatternTool = {
+        name: 'verify_negotiation_pattern',
+        description: 'Verify whether a negotiation pattern is genuinely present in the text',
+        parameters: {
+          is_genuine: { type: 'boolean', description: 'Whether the pattern is genuinely present' },
+          confidence: { type: 'number', description: 'Confidence score 0-1' },
+          reasoning: { type: 'string', description: 'Brief reasoning for the verdict' },
+        },
+      };
+
+      const verified: DetectedPattern[] = [...passThrough];
+
+      // Verify each high-confidence pattern (in parallel for speed)
+      const verificationPromises = needsVerification.map(async (pattern) => {
+        try {
+          const result = await RunAnywhere.chatWithTools(
+            `Does this text genuinely contain a ${pattern.pattern} negotiation tactic: "${pattern.transcript}"`,
+            [verifyPatternTool],
+          );
+
+          // Extract tool call result
+          if (result.toolCalls && result.toolCalls.length > 0) {
+            const toolResult = result.toolCalls[0].arguments;
+            const isGenuine = toolResult.is_genuine === true;
+            const confidence = Number(toolResult.confidence) || 0;
+
+            console.log(
+              `[NegotiationAnalyzer] 🔍 LLM verification: ${pattern.pattern}`,
+              `genuine=${isGenuine}, confidence=${confidence}`,
+            );
+
+            if (isGenuine && confidence > 0.7) {
+              return pattern; // Keep verified pattern
+            }
+            return null; // Discard false positive
+          }
+
+          // If no tool calls returned, keep the original pattern
+          return pattern;
+        } catch (error) {
+          console.log(`[NegotiationAnalyzer] ⚠️ Verification failed for ${pattern.pattern}:`, error);
+          return pattern; // On error, keep original
+        }
+      });
+
+      const results = await Promise.all(verificationPromises);
+      results.forEach(p => {
+        if (p !== null) verified.push(p);
+      });
+
+      console.log(
+        `[NegotiationAnalyzer] ✅ Verification complete: ${needsVerification.length} checked, ${results.filter(r => r !== null).length} kept`,
+      );
+
+      return verified;
+    } catch (error) {
+      console.error('[NegotiationAnalyzer] ❌ LLM verification error, using classifier results:', error);
+      return patterns; // Fallback to unverified
+    }
   }
 }

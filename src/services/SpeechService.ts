@@ -7,8 +7,19 @@
 
 import { NativeModules, Platform, PermissionsAndroid } from 'react-native';
 import { RunAnywhere } from '@runanywhere/core';
+import { VAD } from '@runanywhere/onnx';
 
 const { NativeAudioModule } = NativeModules;
+
+// ============================================================================
+// VAD CONFIGURATION
+// ============================================================================
+
+const VAD_CONFIG = {
+  silenceDurationMs: 800,     // wait 800ms of silence before cutting
+  minSpeechDurationMs: 300,   // ignore chunks shorter than 300ms (noise)
+  sensitivity: 0.6,
+};
 
 // ============================================================================
 // STT MODEL STATUS HELPERS
@@ -62,16 +73,21 @@ export interface AudioLevelCallback {
 
 /**
  * SpeechService - Handles audio recording and speech-to-text
+ * 
+ * Uses Silero VAD (Voice Activity Detection) to intelligently segment audio
+ * instead of blind 5-second chunking. VAD ensures:
+ * - Only speech segments are sent to Whisper (no silence waste)
+ * - Sentences aren't cut mid-word
+ * - Battery is conserved by avoiding inference on silence
  */
 export class SpeechService {
   private isRecording: boolean = false;
   private recordingPath: string | null = null;
   private recordingStartTime: number = 0;
   private audioLevelInterval: NodeJS.Timeout | null = null;
-  private transcriptionInterval: NodeJS.Timeout | null = null;
   private transcriptionCallback: TranscriptionCallback | null = null;
   private audioLevelCallback: AudioLevelCallback | null = null;
-  private lastTranscriptionTime: number = 0;
+  private vadInitialized: boolean = false;
 
   /**
    * Request microphone permission (Android only)
@@ -107,7 +123,7 @@ export class SpeechService {
   }
 
   /**
-   * Start recording audio
+   * Start recording audio with VAD-driven chunking
    */
   async startRecording(
     onTranscription: TranscriptionCallback,
@@ -131,6 +147,9 @@ export class SpeechService {
       }
       console.log('[SpeechService] ✅ Microphone permission granted');
 
+      // Initialize VAD
+      await this.initializeVAD();
+
       // Start native recording
       console.log('[SpeechService] 📼 Starting native recording...');
       const result = await NativeAudioModule.startRecording();
@@ -145,15 +164,13 @@ export class SpeechService {
       console.log('[SpeechService] 📁 Recording path:', result.path);
       console.log('[SpeechService] ⏰ Recording start time:', this.recordingStartTime);
 
-      // Start audio level polling
-      if (onAudioLevel) {
-        this.startAudioLevelPolling();
-        console.log('[SpeechService] 🎚️ Audio level polling started');
-      }
+      // Start audio level polling + VAD frame feeding
+      this.startAudioLevelPolling();
+      console.log('[SpeechService] 🎚️ Audio level polling + VAD frame feeding started');
 
-      // Start continuous transcription (every 5 seconds)
-      this.startContinuousTranscription();
-      console.log('[SpeechService] 🔄 Continuous transcription started');
+      // Start VAD pipeline (replaces old 5-second interval)
+      this.startVADPipeline();
+      console.log('[SpeechService] 🧠 VAD pipeline started');
 
       return true;
     } catch (error) {
@@ -175,8 +192,8 @@ export class SpeechService {
       // Stop audio level polling
       this.stopAudioLevelPolling();
 
-      // Stop continuous transcription
-      this.stopContinuousTranscription();
+      // Stop VAD pipeline
+      this.stopVADPipeline();
 
       // Stop native recording
       console.log('[SpeechService] Stopping recording...');
@@ -219,8 +236,8 @@ export class SpeechService {
       // Stop audio level polling
       this.stopAudioLevelPolling();
 
-      // Stop continuous transcription
-      this.stopContinuousTranscription();
+      // Stop VAD pipeline
+      this.stopVADPipeline();
 
       // Cancel native recording
       await NativeAudioModule.cancelRecording();
@@ -236,6 +253,84 @@ export class SpeechService {
       this.isRecording = false;
     }
   }
+
+  // ============================================================================
+  // VAD PIPELINE
+  // ============================================================================
+
+  /**
+   * Initialize Silero VAD with configuration
+   */
+  private async initializeVAD(): Promise<void> {
+    if (this.vadInitialized) {
+      console.log('[SpeechService] ✅ VAD already initialized');
+      return;
+    }
+
+    try {
+      console.log('[SpeechService] 🧠 Initializing Silero VAD...');
+      await VAD.configure({
+        silenceDurationMs: VAD_CONFIG.silenceDurationMs,
+        minSpeechDurationMs: VAD_CONFIG.minSpeechDurationMs,
+        sensitivity: VAD_CONFIG.sensitivity,
+      });
+      this.vadInitialized = true;
+      console.log('[SpeechService] ✅ VAD initialized with config:', VAD_CONFIG);
+    } catch (error) {
+      console.error('[SpeechService] ❌ VAD initialization failed:', error);
+      throw error;
+    }
+  }
+
+  /**
+   * Start the VAD pipeline — listens for speech start/end events
+   * and triggers transcription on speech end
+   */
+  private startVADPipeline(): void {
+    console.log('[SpeechService] 🧠 Starting VAD event listeners...');
+
+    // Listen for speech end — this is where we get the speech segment
+    VAD.onSpeechEnd(async (audioBuffer: { path: string; durationMs: number }) => {
+      if (!this.isRecording) return;
+
+      try {
+        const { path: segmentPath, durationMs } = audioBuffer;
+        console.log(`[SpeechService] 🗣️ VAD speech ended — segment: ${durationMs}ms`);
+
+        if (!segmentPath) {
+          console.log('[SpeechService] ⚠️ No audio segment path from VAD');
+          return;
+        }
+
+        // Transcribe the VAD-segmented audio
+        await this.transcribeAudio(segmentPath);
+      } catch (error) {
+        console.log('[SpeechService] ⚠️ VAD speech end processing error:', error);
+      }
+    });
+
+    // Listen for speech start (logging only)
+    VAD.onSpeechStart(() => {
+      if (!this.isRecording) return;
+      console.log('[SpeechService] 🗣️ VAD detected speech start');
+    });
+  }
+
+  /**
+   * Stop the VAD pipeline
+   */
+  private stopVADPipeline(): void {
+    try {
+      VAD.removeAllListeners();
+      console.log('[SpeechService] 🧠 VAD pipeline stopped');
+    } catch (error) {
+      console.log('[SpeechService] ⚠️ Error stopping VAD pipeline:', error);
+    }
+  }
+
+  // ============================================================================
+  // TRANSCRIPTION
+  // ============================================================================
 
   /**
    * Transcribe audio file using RunAnywhere STT
@@ -269,12 +364,28 @@ export class SpeechService {
       console.log('[SpeechService] 📝 Text length:', transcription.length, 'chars');
       console.log('[SpeechService] 📝 Text:', transcription);
 
-      // Call callback with transcription
-      if (this.transcriptionCallback) {
-        console.log('[SpeechService] 📤 Calling transcription callback');
-        this.transcriptionCallback(transcription, Date.now());
+      if (transcription.trim().length > 0) {
+        // Sanitize whisper STT tokens that appear during silence
+        const sanitized = transcription
+          .replace(/\[BLANK_AUDIO\]/g, '')
+          .replace(/\[ Pause \]/gi, '')
+          .replace(/\(Pause\)/gi, '')
+          .trim();
+
+        if (sanitized.length > 0) {
+          console.log('[SpeechService] ✅ Transcription result:', sanitized);
+          // Call callback with transcription
+          if (this.transcriptionCallback) {
+            console.log('[SpeechService] 📤 Calling transcription callback');
+            this.transcriptionCallback(sanitized, Date.now());
+          } else {
+            console.log('[SpeechService] ⚠️ No transcription callback registered');
+          }
+        } else {
+          console.log('[SpeechService] ⚠️ Transcription was only silence/pause tokens');
+        }
       } else {
-        console.log('[SpeechService] ⚠️ No transcription callback registered');
+        console.log('[SpeechService] ⚠️ Empty transcription result');
       }
 
       return transcription;
@@ -284,99 +395,12 @@ export class SpeechService {
     }
   }
 
-  private startContinuousTranscription(): void {
-    this.lastTranscriptionTime = Date.now();
-
-    // Check interval every 500ms, but only transcribe when 1.5 seconds have passed
-    this.transcriptionInterval = setInterval(async () => {
-      try {
-        if (!this.isRecording) return;
-
-        const currentTime = Date.now();
-        const timeSinceLast = currentTime - this.lastTranscriptionTime;
-
-        // Extract and transcribe every 5.0 seconds for maximum stability and sentence context
-        if (timeSinceLast >= 5000) {
-          console.log(`[SpeechService] 🔄 Processing ${timeSinceLast}ms chunk...`);
-
-          if (!NativeAudioModule) {
-            console.warn('[SpeechService] ⚠️ NativeAudioModule not available');
-            return;
-          }
-
-          try {
-            // Get EXACTLY the audio recorded since the last transcription. No padding, no overlap.
-            // This guarantees that Whisper evaluates the new chunk as a completely unique, sequential audio segment.
-            const snapshot = await NativeAudioModule.getRecentAudioSnapshot(timeSinceLast);
-            const snapshotPath = snapshot.path;
-
-            if (!snapshotPath || snapshot.fileSize === 0) {
-              console.log('[SpeechService] ⚠️ No audio data in snapshot yet');
-              return;
-            }
-
-            console.log(
-              `[SpeechService] 📸 Got ${timeSinceLast}ms snapshot:`,
-              snapshotPath,
-              'size:',
-              snapshot.fileSize
-            );
-
-            // Use the provided exact domain prompt bias string
-            const DOMAIN_PROMPT = "This conversation includes words like salary, fresher, offer, budget, negotiation, interview, compensation, package, client, proposal, anchor, objection, startup, candidate.";
-            console.log("[STT] Using domain prompt bias.");
-
-            // Transcribe the small snapshot file (O(1) time)
-            const result = await RunAnywhere.transcribeFile(snapshotPath, {
-              initialPrompt: DOMAIN_PROMPT
-            } as any);
-            const newText = (result.text || '').trim();
-
-            if (newText && newText.length > 0) {
-              // Sanitize whisper STT tokens that appear during silence
-              const sanitized = newText
-                .replace(/\[BLANK_AUDIO\]/g, '')
-                .replace(/\[ Pause \]/gi, '')
-                .replace(/\(Pause\)/gi, '')
-                .trim();
-                
-              if (sanitized.length > 0) {
-                console.log('[SpeechService] ✅ New chunk transcription:', sanitized);
-                if (this.transcriptionCallback) {
-                  this.transcriptionCallback(sanitized, currentTime);
-                }
-              } else {
-                console.log('[SpeechService] ⚠️ Chunk was only silence/pause tokens');
-              }
-            } else {
-              console.log('[SpeechService] ⚠️ Empty transcription result for chunk');
-            }
-
-            // Important: Only update time if successful, so we don't drop audio if it failed
-            this.lastTranscriptionTime = currentTime;
-
-          } catch (transcribeError) {
-            console.log('[SpeechService] ⚠️ Continuous transcription skipped:', transcribeError);
-          }
-        }
-      } catch (error) {
-        console.error('[SpeechService] ❌ Continuous transcription error:', error);
-      }
-    }, 1000); // Check interval
-  }
+  // ============================================================================
+  // AUDIO LEVEL POLLING + VAD FRAME FEEDING
+  // ============================================================================
 
   /**
-   * Stop continuous transcription
-   */
-  private stopContinuousTranscription(): void {
-    if (this.transcriptionInterval) {
-      clearInterval(this.transcriptionInterval);
-      this.transcriptionInterval = null;
-    }
-  }
-
-  /**
-   * Start polling audio levels
+   * Start polling audio levels and feeding frames to VAD
    */
   private startAudioLevelPolling(): void {
     let sampleCount = 0;
@@ -402,6 +426,16 @@ export class SpeechService {
         if (this.audioLevelCallback) {
           this.audioLevelCallback(level);
         }
+
+        // Feed audio frame data to VAD for speech detection
+        try {
+          const frameData = await NativeAudioModule.getRecentAudioFrame();
+          if (frameData && frameData.samples) {
+            await VAD.processFrame(frameData.samples);
+          }
+        } catch (vadError) {
+          // VAD frame processing errors are non-fatal — just skip this frame
+        }
       } catch (error) {
         // Ignore polling errors
       }
@@ -417,6 +451,10 @@ export class SpeechService {
       this.audioLevelInterval = null;
     }
   }
+
+  // ============================================================================
+  // STATUS HELPERS
+  // ============================================================================
 
   /**
    * Get recording status
@@ -440,7 +478,7 @@ export class SpeechService {
    */
   cleanup(): void {
     this.stopAudioLevelPolling();
-    this.stopContinuousTranscription();
+    this.stopVADPipeline();
     if (this.isRecording) {
       this.cancelRecording();
     }

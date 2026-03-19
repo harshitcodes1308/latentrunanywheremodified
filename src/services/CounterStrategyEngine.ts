@@ -1,23 +1,32 @@
 /**
  * 🔒 PRIVACY NOTICE
  * All counter-strategy generation runs locally on device.
- * No data leaves this device. No cloud APIs. No LLM calls.
- * Pure rule-based mapping from detected tactics to counter-strategies.
+ * No data leaves this device. No cloud APIs.
+ * Primary path: on-device LLM via RunAnywhere (contextual, streaming).
+ * Fallback: pure rule-based mapping from detected tactics to counter-strategies.
  */
 
-import { NegotiationPattern, CounterStrategy } from '../types/session';
+import { RunAnywhere } from '@runanywhere/core';
+import { NegotiationPattern, NegotiationMode, CounterStrategy } from '../types/session';
 import { getPatternDefinition } from '../ai/patternLibrary';
 
 /**
  * Counter strategy definition for each tactic
  */
-interface CounterStrategyDefinition {
+export interface CounterStrategyDefinition {
+    tactic?: string;
     suggestions: string[];
     explanation: string;
+    confidence?: number;
 }
 
 /**
- * Complete rule-based mapping: tactic → counter-strategies
+ * Callback for streaming partial counter-strategy updates
+ */
+export type StreamingStrategyCallback = (partial: Partial<CounterStrategyDefinition>) => void;
+
+/**
+ * Complete rule-based mapping: tactic → counter-strategies (FALLBACK)
  */
 const COUNTER_STRATEGY_MAP: Record<NegotiationPattern, CounterStrategyDefinition> = {
     [NegotiationPattern.ANCHORING]: {
@@ -127,7 +136,13 @@ const COOLDOWN_MS = 10_000;
 const CONFIDENCE_THRESHOLD = 70;
 
 /**
- * Generate counter-strategies for a detected tactic.
+ * LLM inference timeout (3 seconds)
+ */
+const LLM_TIMEOUT_MS = 3000;
+
+/**
+ * Generate counter-strategies for a detected tactic (synchronous, rule-based).
+ * Returns the static fallback immediately.
  *
  * Returns null if:
  * - Confidence is below threshold
@@ -192,6 +207,181 @@ export const generateCounterStrategies = (
         timestamp: now,
     };
 };
+
+/**
+ * Generate LLM-powered counter-strategies with streaming output.
+ * Falls back to static map if LLM is not loaded or times out (3s).
+ *
+ * @param detectedPattern - The detected negotiation pattern
+ * @param transcriptChunk - The transcript text that triggered detection
+ * @param conversationMode - Current negotiation mode
+ * @param recentHistory - Last 3-4 transcript chunks for context
+ * @param onPartialUpdate - Callback for streaming partial results to UI
+ * @returns Full CounterStrategyDefinition once streaming is complete
+ */
+export const generateLLMCounterStrategy = async (
+    detectedPattern: NegotiationPattern,
+    transcriptChunk: string,
+    conversationMode: NegotiationMode,
+    recentHistory: string[],
+    onPartialUpdate?: StreamingStrategyCallback,
+): Promise<CounterStrategyDefinition> => {
+    const fallback = COUNTER_STRATEGY_MAP[detectedPattern];
+
+    try {
+        // Check if LLM is loaded
+        const isLLMLoaded = await RunAnywhere.isModelLoaded();
+        if (!isLLMLoaded) {
+            console.log('[CounterStrategyEngine] ⚠️ LLM not loaded, using static fallback');
+            return fallback;
+        }
+
+        console.log('[CounterStrategyEngine] 🤖 Generating LLM counter-strategy...');
+
+        const systemPrompt = `You are a real-time negotiation co-pilot. The user is in a live ${conversationMode} conversation.
+The other party just said: "${transcriptChunk}"
+This has been classified as a "${detectedPattern}" tactic.
+Recent conversation context: ${recentHistory.join(' ')}
+
+Respond with ONLY a JSON object in this exact format, no explanation:
+{
+  "tactic": "${detectedPattern}",
+  "explanation": "one sentence explaining what they are doing",
+  "suggestions": [
+    "specific actionable counter-response 1 under 15 words",
+    "specific actionable counter-response 2 under 15 words",
+    "specific actionable counter-response 3 under 15 words"
+  ],
+  "confidence": 0.85
+}`;
+
+        // Create a timeout race
+        const timeoutPromise = new Promise<null>((resolve) => {
+            setTimeout(() => resolve(null), LLM_TIMEOUT_MS);
+        });
+
+        const streamPromise = streamLLMResponse(
+            systemPrompt,
+            detectedPattern,
+            onPartialUpdate,
+        );
+
+        const result = await Promise.race([streamPromise, timeoutPromise]);
+
+        if (result === null) {
+            console.log('[CounterStrategyEngine] ⏰ LLM timeout (3s), using static fallback');
+            return fallback;
+        }
+
+        return result;
+    } catch (error) {
+        console.error('[CounterStrategyEngine] ❌ LLM error, using static fallback:', error);
+        return fallback;
+    }
+};
+
+/**
+ * Internal: Stream LLM response and parse incremental JSON
+ */
+async function streamLLMResponse(
+    systemPrompt: string,
+    detectedPattern: NegotiationPattern,
+    onPartialUpdate?: StreamingStrategyCallback,
+): Promise<CounterStrategyDefinition> {
+    const stream = RunAnywhere.chatStream('Generate counter-strategy', {
+        systemPrompt,
+    });
+
+    let fullResponse = '';
+
+    for await (const token of stream) {
+        fullResponse += token;
+
+        // Try to parse partial JSON for streaming UI updates
+        if (onPartialUpdate) {
+            const partial = tryParsePartialJSON(fullResponse);
+            if (partial) {
+                onPartialUpdate(partial);
+            }
+        }
+    }
+
+    // Parse the complete response
+    const parsed = tryParseCompleteJSON(fullResponse);
+    if (parsed) {
+        return parsed;
+    }
+
+    // If parsing fails, fall back to static
+    console.log('[CounterStrategyEngine] ⚠️ LLM response not valid JSON, using fallback');
+    const fallback = COUNTER_STRATEGY_MAP[detectedPattern];
+    return fallback;
+}
+
+/**
+ * Try to parse partial JSON to extract fields as they stream in.
+ * Returns whatever fields are parseable so far.
+ */
+function tryParsePartialJSON(text: string): Partial<CounterStrategyDefinition> | null {
+    try {
+        // Try to extract explanation first (appears early in the JSON)
+        const explanationMatch = text.match(/"explanation"\s*:\s*"([^"]+)"/);
+        if (!explanationMatch) return null;
+
+        const partial: Partial<CounterStrategyDefinition> = {
+            explanation: explanationMatch[1],
+        };
+
+        // Try to extract suggestions array
+        const suggestionsMatch = text.match(/"suggestions"\s*:\s*\[([^\]]*)/);
+        if (suggestionsMatch) {
+            const suggestionsText = suggestionsMatch[1];
+            const suggestions: string[] = [];
+            const suggestionRegex = /"([^"]+)"/g;
+            let match;
+            while ((match = suggestionRegex.exec(suggestionsText)) !== null) {
+                suggestions.push(match[1]);
+            }
+            if (suggestions.length > 0) {
+                partial.suggestions = suggestions;
+            }
+        }
+
+        return partial;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Try to parse the complete JSON response from LLM
+ */
+function tryParseCompleteJSON(text: string): CounterStrategyDefinition | null {
+    try {
+        // Find JSON object in the response
+        const jsonMatch = text.match(/\{[\s\S]*\}/);
+        if (!jsonMatch) return null;
+
+        const parsed = JSON.parse(jsonMatch[0]);
+
+        if (
+            parsed.explanation &&
+            Array.isArray(parsed.suggestions) &&
+            parsed.suggestions.length > 0
+        ) {
+            return {
+                tactic: parsed.tactic,
+                explanation: parsed.explanation,
+                suggestions: parsed.suggestions.slice(0, 3),
+                confidence: parsed.confidence,
+            };
+        }
+
+        return null;
+    } catch {
+        return null;
+    }
+}
 
 /**
  * Reset cooldown for a specific tactic (for testing)

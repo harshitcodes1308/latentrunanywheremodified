@@ -162,7 +162,7 @@ export const LiveSessionScreen: React.FC<LiveSessionScreenProps> = ({ navigation
     const loadingText = !isSDKReady
       ? 'Setting up on-device AI'
       : isSTTDownloading
-        ? 'First-time setup (~75MB)'
+        ? 'First-time setup (~150MB)'
         : isSTTLoading
           ? 'Almost ready...'
           : 'Preparing speech recognition';
@@ -215,7 +215,7 @@ export const LiveSessionScreen: React.FC<LiveSessionScreenProps> = ({ navigation
       {/* Counter Strategy Card — only shown when tactic is detected */}
       {activeStrategy && state.tactic != null && (
         <View style={styles.counterStrategyPanel}>
-          <CounterStrategyCard strategy={activeStrategy} />
+          <CounterStrategyCard strategy={activeStrategy} isStreaming={state.isStreamingStrategy} />
         </View>
       )}
 

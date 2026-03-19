@@ -24,7 +24,7 @@
  */
 
 import { useReducer, useRef, useCallback, useEffect } from 'react';
-import { NegotiationMode, Session, AnalysisResult } from '../types/session';
+import { NegotiationMode, NegotiationPattern, Session, AnalysisResult } from '../types/session';
 import {
     sessionReducer,
     createInitialState,
@@ -33,7 +33,7 @@ import {
 } from '../state/sessionReducer';
 import { SessionEngine } from '../services/SessionEngine';
 import { LocalStorageService } from '../services/LocalStorageService';
-import { resetAllCooldowns } from '../services/CounterStrategyEngine';
+import { resetAllCooldowns, generateLLMCounterStrategy } from '../services/CounterStrategyEngine';
 
 // ─────────────────────────── Return Type ───────────────────────────
 
@@ -95,6 +95,15 @@ export const useLiveSession = (): UseLiveSessionReturn => {
      */
     const analysisDebounceRef = useRef<NodeJS.Timeout | null>(null);
 
+    /**
+     * Rolling buffer of recent transcript chunks for LLM context.
+     * Kept in a ref to avoid re-renders.
+     */
+    const recentChunksRef = useRef<string[]>([]);
+
+    /** Track current mode for LLM context */
+    const modeRef = useRef<NegotiationMode>(NegotiationMode.SALES);
+
     // ─── Initialize SessionEngine ───
     useEffect(() => {
         sessionEngineRef.current = new SessionEngine();
@@ -146,6 +155,10 @@ export const useLiveSession = (): UseLiveSessionReturn => {
                 startTime: Date.now(),
             });
 
+            // Track mode for LLM context
+            modeRef.current = mode;
+            recentChunksRef.current = [];
+
             try {
                 // Start SessionEngine — it calls our callbacks for transcript + analysis
                 const started = await sessionEngineRef.current.startSession(
@@ -172,6 +185,11 @@ export const useLiveSession = (): UseLiveSessionReturn => {
                                     type: 'SYNC_TRANSCRIPT',
                                     transcript: engineState.transcript,
                                 });
+
+                                // Update recent chunks ref for LLM context
+                                recentChunksRef.current = engineState.transcript
+                                    .slice(-3)
+                                    .map(c => c.text);
                             }
                         }
 
@@ -185,12 +203,40 @@ export const useLiveSession = (): UseLiveSessionReturn => {
 
                             analysisDebounceRef.current = setTimeout(() => {
                                 if (!isLiveRef.current) return;
+
+                                const latestPatterns = engineState.detectedPatterns;
+                                const latestFocusScore = engineState.currentFocusScore;
+
                                 safeDispatch({
                                     type: 'TACTIC_DETECTED',
-                                    patterns: engineState.detectedPatterns,
-                                    focusScore: engineState.currentFocusScore,
+                                    patterns: latestPatterns,
+                                    focusScore: latestFocusScore,
                                     timestampMs: Date.now(),
                                 });
+
+                                // Kick off async LLM streaming counter-strategy
+                                if (latestPatterns.length > 0) {
+                                    const topPattern = [...latestPatterns]
+                                        .sort((a, b) => b.confidenceScore - a.confidenceScore)[0];
+
+                                    if (topPattern && topPattern.confidenceScore >= 45) {
+                                        generateLLMCounterStrategy(
+                                            topPattern.pattern,
+                                            topPattern.transcript,
+                                            modeRef.current,
+                                            recentChunksRef.current,
+                                            (partial) => {
+                                                if (!isLiveRef.current) return;
+                                                safeDispatch({
+                                                    type: 'STREAMING_STRATEGY_UPDATE',
+                                                    partial,
+                                                });
+                                            },
+                                        ).catch(err => {
+                                            console.log('[useLiveSession] LLM streaming error (fallback used):', err);
+                                        });
+                                    }
+                                }
                             }, ANALYSIS_DEBOUNCE_MS);
                         }
 

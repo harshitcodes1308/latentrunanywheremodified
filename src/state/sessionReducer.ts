@@ -67,6 +67,8 @@ export interface SessionState {
     audioLevel: number;
     /** Last error message */
     error: string | null;
+    /** Whether a streaming LLM strategy update is in progress */
+    isStreamingStrategy: boolean;
 }
 
 // ─────────────────────────── Initial State ───────────────────────────
@@ -89,6 +91,7 @@ export const createInitialState = (
     focusScore: 100,
     audioLevel: 0,
     error: null,
+    isStreamingStrategy: false,
 });
 
 // ─────────────────────────── Action Types ───────────────────────────
@@ -107,6 +110,13 @@ export type SessionAction =
     | { type: 'UPDATE_DURATION'; duration: number }
     | { type: 'UPDATE_AUDIO_LEVEL'; level: number }
     | { type: 'SET_ERROR'; message: string }
+    | {
+        type: 'STREAMING_STRATEGY_UPDATE';
+        partial: {
+            explanation?: string;
+            suggestions?: string[];
+        };
+    }
     | { type: 'RESET' };
 
 // ─────────────────────────── Constants ───────────────────────────
@@ -274,6 +284,7 @@ export const sessionReducer = (
                 activeStrategy: strategy || state.activeStrategy,
                 lastTacticAtMs: timestampMs,
                 focusScore,
+                isStreamingStrategy: false,
             };
         }
 
@@ -291,6 +302,42 @@ export const sessionReducer = (
         case 'SET_ERROR': {
             console.log('[sessionReducer] ❌ SET_ERROR:', action.message);
             return { ...state, error: action.message };
+        }
+
+        // ─── Streaming Strategy Update (from LLM) ───
+        case 'STREAMING_STRATEGY_UPDATE': {
+            if (state.status !== 'RUNNING') return state;
+
+            const { partial } = action;
+            const currentStrategy = state.activeStrategy;
+
+            if (!currentStrategy) {
+                // No base strategy yet — create a partial one
+                return {
+                    ...state,
+                    isStreamingStrategy: true,
+                    activeStrategy: {
+                        tactic: state.tactic || NegotiationPattern.ANCHORING,
+                        tacticDisplayName: '',
+                        confidence: state.confidence,
+                        suggestions: partial.suggestions || [],
+                        explanation: partial.explanation || '',
+                        timestamp: Date.now(),
+                    },
+                };
+            }
+
+            // Merge partial update into existing strategy
+            return {
+                ...state,
+                isStreamingStrategy: !partial.suggestions || partial.suggestions.length < 3,
+                activeStrategy: {
+                    ...currentStrategy,
+                    explanation: partial.explanation || currentStrategy.explanation,
+                    suggestions: partial.suggestions || currentStrategy.suggestions,
+                    timestamp: Date.now(),
+                },
+            };
         }
 
         // ─── Reset ───

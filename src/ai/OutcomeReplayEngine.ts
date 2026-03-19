@@ -129,7 +129,7 @@ export const OutcomeReplayEngine = {
                     tacticType: NegotiationPattern.BUDGET_OBJECTION,
                     delta
                 };
-            case NegotiationPattern.STRENGTH_SIGNAL:
+                            case NegotiationPattern.STRENGTH_SIGNAL:
                 return {
                     originalQuote: pattern.context ?? "Transcript unavailable",
                     originalStrengthScore: originalStrength,

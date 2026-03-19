@@ -11,6 +11,7 @@ import {
   TranscriptChunk,
   DetectedPattern,
   NegotiationMode,
+  NegotiationPattern,
   CognitiveMetrics,
   SessionSummary,
 } from '../types/session';
@@ -19,6 +20,7 @@ import { NegotiationAnalyzer } from './NegotiationAnalyzer';
 import { LocalStorageService } from './LocalStorageService';
 import { calculateCognitiveMetrics } from '../ai/scoringEngine';
 import { autoCorrectTranscript } from '../ai/WhisperAutoCorrector';
+import { generateLLMCounterStrategy, StreamingStrategyCallback } from './CounterStrategyEngine';
 
 export interface SessionUpdateCallback {
   (state: LiveSessionState): void;
@@ -98,6 +100,8 @@ export class SessionEngine {
   private debugTranscriptIndex: number = 0;
   private debugInterval: NodeJS.Timeout | null = null;
   private debugMode: boolean = false;
+  private recentChunks: string[] = [];  // Rolling buffer of last 3 transcript chunks for LLM context
+  private streamingStrategyCallback: StreamingStrategyCallback | null = null;
 
   constructor() {
     this.speechService = new SpeechService();
@@ -313,6 +317,13 @@ export class SessionEngine {
       };
       this.state.transcript.push(chunk);
     }
+
+    // Update rolling buffer of recent chunks for LLM context
+    this.recentChunks.push(cleanedText);
+    if (this.recentChunks.length > 3) {
+      this.recentChunks.shift();
+    }
+
     this.state.duration = Date.now() - this.state.startTime;
     this.triggerDebouncedAnalysis();
   }
